@@ -1,0 +1,137 @@
+name: Gerar APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Criar o projeto
+        run: |
+          mkdir -p app/src/main/java/vale/corrida app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'vale.corrida'
+              compileSdk 34
+              defaultConfig { applicationId 'vale.corrida'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Vale a corrida">
+              <service android:name=".Leitor" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/leitor"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/leitor.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="200"/>
+          EOF
+          cat > app/src/main/java/vale/corrida/Leitor.java <<'EOF'
+          package vale.corrida;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.view.accessibility.AccessibilityWindowInfo;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.util.Locale;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public class Leitor extends AccessibilityService {
+              // Seus valores: mude aqui
+              static final double MINIMO_POR_KM = 2.00;
+              static final double DESGASTE_POR_KM = 0.10;
+
+              static final Pattern DINHEIRO = Pattern.compile("R\\$\\s*([\\d.]+,\\d{2})");
+              static final Pattern DISTANCIA = Pattern.compile("Dist[âa]ncia total\\s*([\\d]+(?:[,.]\\d+)?)\\s*(km|m)\\b");
+              TextView aviso;
+
+              @Override protected void onServiceConnected() {
+                  Toast.makeText(this, "Leitor ligado", Toast.LENGTH_LONG).show();
+              }
+
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+                  StringBuilder t = new StringBuilder();
+                  for (AccessibilityWindowInfo w : getWindows()) ler(w.getRoot(), t);
+                  String tela = t.toString().replace('\u00a0', ' ');
+                  Matcher d = DISTANCIA.matcher(tela);
+                  if (!tela.contains("Aceitar") || !d.find()) { esconder(); return; }
+                  double km = Double.parseDouble(d.group(1).replace(',', '.'));
+                  if (d.group(2).equals("m")) km /= 1000;
+                  // o maior valor na tela é o total; o bônus é menor
+                  double valor = 0;
+                  Matcher m = DINHEIRO.matcher(tela);
+                  while (m.find()) valor = Math.max(valor, Double.parseDouble(m.group(1).replace(".", "").replace(',', '.')));
+                  if (valor <= 0 || km <= 0) { esconder(); return; }
+                  double liquido = valor - km * DESGASTE_POR_KM;
+                  double porKm = liquido / km;
+                  String nota = porKm >= MINIMO_POR_KM ? "VALE" : porKm >= MINIMO_POR_KM * 0.75 ? "PENSE BEM" : "NÃO VALE";
+                  int cor = porKm >= MINIMO_POR_KM ? 0xFF0B7A45 : porKm >= MINIMO_POR_KM * 0.75 ? 0xFF8A6100 : 0xFFC0271D;
+                  mostrar(String.format(new Locale("pt", "BR"), "%s\nR$ %.2f por km\nSobra R$ %.2f em %.1f km", nota, porKm, liquido, km), cor);
+              }
+
+              void ler(AccessibilityNodeInfo n, StringBuilder t) {
+                  if (n == null) return;
+                  if (n.getText() != null) t.append(n.getText()).append(' ');
+                  else if (n.getContentDescription() != null) t.append(n.getContentDescription()).append(' ');
+                  for (int i = 0; i < n.getChildCount(); i++) ler(n.getChild(i), t);
+              }
+
+              void mostrar(String texto, int cor) {
+                  if (aviso == null) {
+                      aviso = new TextView(this);
+                      aviso.setTextColor(Color.WHITE);
+                      aviso.setTextSize(22);
+                      aviso.setGravity(Gravity.CENTER);
+                      aviso.setPadding(40, 24, 40, 24);
+                      WindowManager.LayoutParams p = new WindowManager.LayoutParams(-2, -2,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                          PixelFormat.TRANSLUCENT);
+                      p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                      p.y = 120;
+                      getSystemService(WindowManager.class).addView(aviso, p);
+                  }
+                  if (!texto.contentEquals(aviso.getText())) aviso.setText(texto);
+                  aviso.setBackgroundColor(cor);
+              }
+
+              void esconder() {
+                  if (aviso != null) getSystemService(WindowManager.class).removeView(aviso);
+                  aviso = null;
+              }
+
+              @Override public void onInterrupt() { esconder(); }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vale-a-corrida
+          path: app/build/outputs/apk/debug/app-debug.apk
